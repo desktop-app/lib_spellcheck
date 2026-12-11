@@ -10,16 +10,14 @@
 #include "base/debug_log.h"
 #include "base/flat_map.h"
 #include "base/flat_set.h"
-#include "crl/crl_object_on_queue.h"
-
-#include "SyntaxHighlighter.h"
+#include "crl/crl_object_on_thread.h"
 
 #include <QtCore/QFile>
+#include <QtCore/QtEndian>
 
 #include <xxhash.h>
 #include <deque>
-#include <variant>
-#include <string>
+#include <string_view>
 
 void spellchecker_InitHighlightingResource() {
 #ifdef Q_OS_MACOS // Use resources from the .app bundle on macOS.
@@ -37,16 +35,19 @@ namespace Spellchecker {
 namespace {
 
 constexpr auto kCacheLimit = 256;
+constexpr auto kTokenBytes = 20;
 
+SyntaxTokenizer Tokenizer;
 base::flat_map<XXH64_hash_t, EntitiesInText> Cache;
 std::deque<XXH64_hash_t> CacheOrder;
 base::flat_set<XXH64_hash_t> Pending;
 HighlightProcessId ProcessIdAutoIncrement/* = 0*/;
 rpl::event_stream<HighlightProcessId> ReadyStream;
+bool ReadyFiring = false;
 
 class QueuedHighlighter final {
 public:
-	QueuedHighlighter();
+	explicit QueuedHighlighter(SyntaxTokenizer tokenizer);
 
 	struct Request {
 		uint64 hash = 0;
@@ -57,17 +58,22 @@ public:
 	void notify(HighlightProcessId id);
 
 private:
-	using Task = std::variant<Request, HighlightProcessId>;
+	[[nodiscard]] std::optional<EntitiesInText> highlight(
+		const Request &request);
 
-	std::vector<Task> _tasks;
-
-	std::unique_ptr<SyntaxHighlighter> _highlighter;
+	const SyntaxTokenizer _tokenizer;
+	QByteArray _grammars;
 
 };
 
-[[nodiscard]] crl::object_on_queue<QueuedHighlighter> &Highlighter() {
-	static auto result = crl::object_on_queue<QueuedHighlighter>();
-	return result;
+crl::object_on_thread<QueuedHighlighter> *Worker = nullptr;
+
+[[nodiscard]] crl::object_on_thread<QueuedHighlighter> &Highlighter() {
+	if (!Worker) {
+		Worker = new crl::object_on_thread<QueuedHighlighter>(
+			SyntaxTokenizer(Tokenizer));
+	}
+	return *Worker;
 }
 
 [[nodiscard]] const QString &LookupAlias(const QString &language) {
@@ -78,28 +84,12 @@ private:
 	return (i != end(kAliases)) ? i->second : language;
 }
 
-QueuedHighlighter::QueuedHighlighter() {
-	spellchecker_InitHighlightingResource();
-}
-
-void QueuedHighlighter::process(Request request) {
-	if (!_highlighter) {
-		auto file = QFile(":/misc/grammars.dat");
-		const auto size = file.size();
-		const auto ok1 = file.open(QIODevice::ReadOnly);
-		auto grammars = std::string();
-		grammars.resize(size);
-		const auto ok2 = (file.read(grammars.data(), size) == size);
-		Assert(ok1 && ok2);
-
-		_highlighter = std::make_unique<SyntaxHighlighter>(grammars);
-	}
-
-	const auto text = request.text.toStdString();
-	const auto language = LookupAlias(request.language.toLower());
-	const auto tokens = _highlighter->tokenize(text, language.toStdString());
-
-	static const auto colors = base::flat_map<std::string, int>{
+// Like prism.js themes: by type, then by alias, else as the parent.
+[[nodiscard]] int ColorOf(
+		std::string_view type,
+		std::string_view alias,
+		int parent) {
+	static const auto colors = base::flat_map<std::string_view, int>{
 		{ "comment"      , 1 },
 		{ "block-comment", 1 },
 		{ "prolog"       , 1 },
@@ -128,58 +118,135 @@ void QueuedHighlighter::process(Request request) {
 		{ "class-name"   , 7 },
 		{ "inserted"     , 8 },
 	};
+	const auto i = colors.find(type);
+	if (i != end(colors)) {
+		return i->second;
+	}
+	const auto j = colors.find(alias);
+	return (j != end(colors)) ? j->second : parent;
+}
 
-	// Like prism.js themes: by type, then by alias, else as the parent.
-	const auto colorOf = [&](const Syntax &syntax, int parent) {
-		const auto i = colors.find(syntax.type());
-		if (i != end(colors)) {
-			return i->second;
-		}
-		const auto j = colors.find(syntax.alias());
-		return (j != end(colors)) ? j->second : parent;
+[[nodiscard]] bool IsUtf8Continuation(uchar byte) {
+	return (byte & 0xC0) == 0x80;
+}
+
+[[nodiscard]] std::optional<EntitiesInText> ParseAnswer(
+		const QByteArray &body,
+		const QByteArray &code,
+		int length) {
+	struct Scope {
+		uint32 end = 0;
+		uint64 byteEnd = 0;
+		int color = 0;
 	};
-
-	auto offset = 0;
+	auto data = body.constData();
+	auto left = uint64(body.size());
+	const auto number = [&](uint32 &value) {
+		if (left < 4) {
+			return false;
+		}
+		value = qFromLittleEndian<quint32>(data);
+		data += 4;
+		left -= 4;
+		return true;
+	};
+	const auto string = [&](std::string_view &value) {
+		auto size = uint32();
+		if (!number(size) || size > left) {
+			return false;
+		}
+		value = std::string_view(data, size);
+		data += size;
+		left -= size;
+		return QByteArrayView(value.data(), qsizetype(size)).isValidUtf8();
+	};
+	const auto codeSize = uint64(code.size());
+	const auto boundary = [&](uint64 position) {
+		return (position == codeSize)
+			|| !IsUtf8Continuation(uchar(code[qsizetype(position)]));
+	};
+	auto count = uint32();
+	if (!number(count) || count > left / kTokenBytes) {
+		return std::nullopt;
+	}
+	auto stack = std::vector<Scope>{ { count, codeSize, 0 } };
 	auto entities = EntitiesInText();
-	auto rebuilt = QString();
-	rebuilt.reserve(request.text.size());
-	const auto enumerate = [&](
-			const TokenList &list,
-			int color,
-			auto &&self) -> void {
-		for (const auto &node : list) {
-			if (node.isSyntax()) {
-				const auto &syntax = static_cast<const Syntax&>(node);
-				self(syntax.children(), colorOf(syntax, color), self);
-			} else {
-				const auto text = static_cast<const Text&>(node).value();
-				const auto utf16 = QString::fromUtf8(
-					text.data(),
-					text.size());
-				const auto length = utf16.size();
-				rebuilt.append(utf16);
-				if (color) {
-					entities.push_back(EntityInText(
-						EntityType::Colorized,
-						offset,
-						length,
-						QChar(ushort(color))));
-				}
-				offset += length;
+	auto position = uint64();
+	auto offset = 0;
+	auto empty = uint64();
+	for (auto i = uint32(); ; ++i) {
+		while (!stack.empty() && stack.back().end == i) {
+			if (stack.back().byteEnd != position) {
+				return std::nullopt;
+			}
+			stack.pop_back();
+		}
+		if (i == count) {
+			break;
+		}
+		auto start = uint32();
+		auto size = uint32();
+		auto end = uint32();
+		auto type = std::string_view();
+		auto alias = std::string_view();
+		const auto &parent = stack.back();
+		if (!number(start)
+			|| !number(size)
+			|| !number(end)
+			|| !string(type)
+			|| !string(alias)
+			|| start != position
+			|| size > parent.byteEnd - position
+			|| !boundary(position + size)
+			|| end <= i
+			|| end > parent.end) {
+			return std::nullopt;
+		} else if (!type.empty() || !alias.empty()) {
+			if (size && end == i + 1) {
+				return std::nullopt;
+			}
+			const auto color = ColorOf(type, alias, parent.color);
+			stack.push_back({ end, position + size, color });
+			continue;
+		} else if (end != i + 1) {
+			return std::nullopt;
+		}
+		auto utf16 = 0;
+		for (const auto till = position + size; position != till; ++position) {
+			const auto byte = uchar(code[qsizetype(position)]);
+			if (!IsUtf8Continuation(byte)) {
+				utf16 += (byte >= 0xF0) ? 2 : 1;
 			}
 		}
-	};
-	enumerate(tokens, 0, enumerate);
-	const auto hash = request.hash;
-	if (offset != request.text.size()) {
-		// Something went wrong.
-		LOG(("Highlighting Error: for language '%1', text: %2"
-			).arg(request.language, request.text));
-		entities.clear();
+		if (parent.color) {
+			if (!size && ++empty > codeSize + 1) {
+				return std::nullopt;
+			}
+			entities.push_back(EntityInText(
+				EntityType::Colorized,
+				offset,
+				utf16,
+				QChar(ushort(parent.color))));
+		}
+		offset += utf16;
 	}
+	if (left || offset != length) {
+		return std::nullopt;
+	}
+	return entities;
+}
+
+QueuedHighlighter::QueuedHighlighter(SyntaxTokenizer tokenizer)
+: _tokenizer(std::move(tokenizer)) {
+	spellchecker_InitHighlightingResource();
+}
+
+void QueuedHighlighter::process(Request request) {
+	auto entities = highlight(request);
+	const auto hash = request.hash;
 	crl::on_main([hash, entities = std::move(entities)]() mutable {
 		Pending.remove(hash);
-		if (!Cache.emplace(hash, std::move(entities)).second) {
+		if (!entities || !Cache.emplace(hash, std::move(*entities)).second) {
 			return;
 		}
 		CacheOrder.push_back(hash);
@@ -190,9 +257,39 @@ void QueuedHighlighter::process(Request request) {
 	});
 }
 
+std::optional<EntitiesInText> QueuedHighlighter::highlight(
+		const Request &request) {
+	if (_grammars.isEmpty()) {
+		auto file = QFile(u":/misc/grammars.dat"_q);
+		if (file.open(QIODevice::ReadOnly)) {
+			_grammars = file.readAll();
+		}
+		if (_grammars.isEmpty()) {
+			LOG(("Highlighting Error: Could not read the grammars."));
+			return std::nullopt;
+		}
+	}
+	const auto code = request.text.toUtf8();
+	const auto answer = _tokenizer(
+		_grammars,
+		LookupAlias(request.language.toLower()).toUtf8(),
+		code);
+	if (!answer) {
+		return std::nullopt;
+	}
+	auto result = ParseAnswer(*answer, code, int(request.text.size()));
+	if (!result) {
+		LOG(("Highlighting Error: Wrong answer for %1 bytes of code."
+			).arg(code.size()));
+	}
+	return result;
+}
+
 void QueuedHighlighter::notify(HighlightProcessId id) {
 	crl::on_main([=] {
+		const auto firing = std::exchange(ReadyFiring, true);
 		ReadyStream.fire_copy(id);
+		ReadyFiring = firing;
 	});
 }
 
@@ -277,7 +374,25 @@ void Notify(uint64 processId) {
 
 } // namespace
 
+void SetSyntaxTokenizer(SyntaxTokenizer tokenizer) {
+	Tokenizer = std::move(tokenizer);
+}
+
+bool StopSyntaxHighlighting(Fn<void()> finishOnTokenizerThread) {
+	Tokenizer = nullptr;
+	if (!Worker) {
+		return false;
+	}
+	Worker->with([=](QueuedHighlighter &) {
+		finishOnTokenizerThread();
+	});
+	return true;
+}
+
 HighlightProcessId TryHighlightSyntax(TextWithEntities &text) {
+	if (!Tokenizer) {
+		return 0;
+	}
 	auto b = text.entities.begin();
 	auto i = b;
 	auto e = text.entities.end();
@@ -295,12 +410,15 @@ HighlightProcessId TryHighlightSyntax(TextWithEntities &text) {
 			b = text.entities.begin();
 			e = text.entities.end();
 		} else {
-			// Skip re-scheduling an already-queued block.
-			if (Pending.emplace(already.hash).second) {
-				Schedule(already.hash, text, i);
-			}
-			if (!processId) {
-				processId = ++ProcessIdAutoIncrement;
+			// A Ready's rebuild leaves a settled miss for its next use.
+			if (!ReadyFiring || Pending.contains(already.hash)) {
+				// Skip re-scheduling an already-queued block.
+				if (Pending.emplace(already.hash).second) {
+					Schedule(already.hash, text, i);
+				}
+				if (!processId) {
+					processId = ++ProcessIdAutoIncrement;
+				}
 			}
 			++i;
 		}

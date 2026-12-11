@@ -136,7 +136,6 @@ PRIVATE
     desktop-app::lib_base
     desktop-app::lib_rpl
     desktop-app::lib_crl
-    desktop-app::lib_prisma
     desktop-app::external_qt
     desktop-app::external_ranges
     desktop-app::external_gsl

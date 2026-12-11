@@ -8,9 +8,18 @@
 
 #include "ui/text/text_entity.h"
 
+#include <optional>
+
 namespace Spellchecker {
 
 using HighlightProcessId = uint64;
+using SyntaxTokenizer = Fn<std::optional<QByteArray>(
+	const QByteArray &grammars,
+	const QByteArray &language,
+	const QByteArray &code)>;
+
+void SetSyntaxTokenizer(SyntaxTokenizer tokenizer);
+[[nodiscard]] bool StopSyntaxHighlighting(Fn<void()> finishOnTokenizerThread);
 
 // Returning zero means we highlighted everything already.
 [[nodiscard]] HighlightProcessId TryHighlightSyntax(TextWithEntities &text);
