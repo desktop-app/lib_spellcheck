@@ -5,7 +5,7 @@
 // https://github.com/desktop-app/legal/blob/master/LEGAL
 //
 
-#include "spellcheck/spelling_highlighter.h"
+#include "spellcheck/document_spelling.h"
 
 #include "ui/platform/ui_platform_utility.h"
 #include "ui/widgets/shadow.h"
@@ -14,6 +14,7 @@
 
 #include <QtGui/QGuiApplication>
 #include <QtGui/QScreen>
+#include <QtWidgets/QMenu>
 
 namespace Spelling::Helper {
 namespace {

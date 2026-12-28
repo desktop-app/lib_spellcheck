@@ -55,6 +55,8 @@ PRIVATE
     spellcheck/third_party/hunspell_controller.h
     spellcheck/third_party/spellcheck_hunspell.cpp
     spellcheck/third_party/spellcheck_hunspell.h
+    spellcheck/document_spelling.cpp
+    spellcheck/document_spelling.h
     spellcheck/spellcheck_types.h
     spellcheck/spellcheck_highlight_syntax.cpp
     spellcheck/spellcheck_highlight_syntax.h
