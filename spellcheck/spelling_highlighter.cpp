@@ -473,7 +473,7 @@ bool SpellingHighlighter::isSkippableWord(int position, int length) {
 		return true;
 	}
 	const auto text = documentText();
-	const auto ref = base::StringViewMid(text, position, length);
+	const auto ref = QStringView(text).mid(position, length);
 	if (ref.isNull()) {
 		return true;
 	}
@@ -763,7 +763,7 @@ int SpellingHighlighter::compareDocumentText(
 	if (_lastPlainText.size() < textPos + textLen) {
 		return -1;
 	}
-	const auto p = base::StringViewMid(_lastPlainText, textPos, textLen);
+	const auto p = QStringView(_lastPlainText).mid(textPos, textLen);
 	if (p.isNull()) {
 		return -1;
 	}
