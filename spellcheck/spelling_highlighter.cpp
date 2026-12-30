@@ -16,7 +16,6 @@
 #include "ui/text/text_utilities.h"
 #include "ui/widgets/popup_menu.h"
 #include "ui/ui_utility.h"
-#include "base/qt/qt_common_adapters.h"
 #include "base/platform/base_platform_info.h"
 #include "base/event_filter.h"
 #include "styles/palette.h"
